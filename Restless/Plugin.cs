@@ -20,7 +20,7 @@ namespace RavenIron.Restless
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "com.raveniron.restless";
-        public const string Version = "0.2.2";
+        public const string Version = "0.2.3";
         internal static ManualLogSource Log;
 
         internal static ConfigEntry<bool> Enabled;
@@ -178,6 +178,8 @@ namespace RavenIron.Restless
             if (r.Done)
             {
                 Log.LogInfo($"Reset {site.Name} at ({p.x:0}, {p.z:0}), zone {site.Zone} ({reason}): removed {r.Deleted}, kept {r.Kept}, respawned {r.Spawned}.");
+                if (r.SparedSpawners > 0 || r.SparedCreatures > 0)
+                    Log.LogInfo($"  spawn guard at {site.Name}: left {r.SparedSpawners} other spawner(s) and {r.SparedCreatures} creature(s) tied to one.");
                 if (VerboseLogging.Value && r.Kept > 0) Log.LogInfo($"  kept: {r.KeptSummary(12)}");
                 if (VerboseLogging.Value)
                 {

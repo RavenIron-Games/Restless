@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.3
+
+- **Spawn guard: a reset no longer takes another place's spawners or their creatures.** Above ground, a troll cave, fuling
+  village or charred fortress (and a dungeon's entrance) can sit beside a runestone's boar spawn points or a greydwarf nest.
+  A nest inside the reset footprint was deleted for good, because nobody built it and the rebuild only places the
+  location's own things. A spawner the location does not place is now always left alone.
+- A creature tied to a spawner that stays is left alone too, wherever it stands, so a runestone's boar that wandered into
+  a reset footprint is no longer deleted (its spawn point would only have made another).
+- Dungeon interiors reset exactly as before. The log adds a `spawn guard` line when a reset left anything for these reasons.
+
 ## 0.2.2
 
 - Works on Valheim 1.0.30. That update renamed the property Restless reads a location's name from, and every check

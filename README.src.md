@@ -19,9 +19,11 @@ On a long-running server every crypt, cave and camp near home gets cleared once 
 
 It happens quietly, the next time someone comes near, and never while anyone is standing in it. Nothing a player built is ever touched.
 
-{{rune ᛞ | NEW IN {{version}} | VALHEIM 1.0.30 | 8b1e1e}}
+{{rune ᛞ | NEW IN {{version}} | SPAWN GUARD | 8b1e1e}}
 
-> **⚒️ Works on Valheim 1.0.30.** That update renamed something Restless reads every location's name from, and 0.2.1 stopped resetting anything (its log filled with `MissingMethodException`). This version reads it under either name, so it runs on 1.0.30 and on older versions alike. It also leaves OreMines' mines to OreMines, which resets them itself.
+> **🛡️ Spawn guard.** A reset leaves other places' spawners alone: a runestone's boar spawn points, a greydwarf nest beside a troll cave or a fuling village. It also leaves any creature tied to a spawner that stays. Before, a nest inside a reset's footprint was deleted for good. Dungeon interiors reset exactly as before.
+>
+> **From 0.2.2:** works on Valheim 1.0.30 (0.2.1 stopped resetting anything there), and leaves OreMines' mines to OreMines, which resets them itself.
 >
 > **From 0.2.1:** troll caves reset properly, with no more trolls, chests and mushrooms piling up.
 >

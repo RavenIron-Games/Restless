@@ -27,7 +27,8 @@ namespace RavenIron.Restless
     ///
     /// Never deleted: players, tombstones, anything with a creator (player pieces, carts, boats), tamed creatures,
     /// terrain edits, the zone's control object, vegetation, objects whose prefab the server cannot resolve, and
-    /// (by default) dropped items.
+    /// (by default) dropped items. Above ground, also never (0.2.3): a spawner that is not the location's own (a
+    /// runestone's boar spawn point, a greydwarf nest) and a creature tied to a spawner that stays.
     /// </summary>
     internal static class Resetter
     {
@@ -82,7 +83,7 @@ namespace RavenIron.Restless
         }
 
         [Flags]
-        private enum PrefabKind { None = 0, Unknown = 1, Character = 2, Item = 4, Piece = 8, Structure = 16 }
+        private enum PrefabKind { None = 0, Unknown = 1, Character = 2, Item = 4, Piece = 8, Structure = 16, Spawner = 32 }
 
         internal static bool TryResolve()
         {
@@ -241,6 +242,8 @@ namespace RavenIron.Restless
             public bool Done, Retry, Waiting;
             public string Why = "";
             public int Deleted, Kept, Spawned;
+            /// <summary>0.2.3 spawn guard: another location's spawners, and creatures tied to a spawner that stays, left alone.</summary>
+            public int SparedSpawners, SparedCreatures;
             public readonly Dictionary<int, int> KeptByPrefab = new Dictionary<int, int>();
 
             /// <summary>The most-kept prefabs, for the verbose log: "Pickable_Barley x12, ...".</summary>
@@ -359,6 +362,13 @@ namespace RavenIron.Restless
                 if (zdo.GetBool(ZDOVars.s_tamed)) { r.Keep(prefab); continue; }
                 if (!own && (kind & PrefabKind.Item) != 0 && Plugin.KeepDroppedItems.Value) { r.Keep(prefab); continue; }
 
+                // Spawn guard (0.2.3). Above ground a location sits among other places' spawners: a runestone's boar spawn
+                // points, a greydwarf nest. The rules below would wipe a nest (it can be broken, and nobody built it) and
+                // nothing would bring it back, since the rebuild only places this location's own. A spawner this location
+                // does not place is never its to take. Its own spawners (and a camp's rooms' spawners) are in `own` and
+                // still rebuild. A dungeon interior is all the dungeon's, so it is left out of this.
+                if (!interior && !own && (kind & PrefabKind.Spawner) != 0) { r.Keep(prefab); r.SparedSpawners++; continue; }
+
                 // Inside a dungeon, or a ground generator's box, everything not protected above belongs to it. Elsewhere:
                 // what the location places, the creatures standing in it, and any structure nobody built. A structure
                 // (a piece, or anything that can be broken) with no creator inside a location is the location's, even
@@ -385,6 +395,27 @@ namespace RavenIron.Restless
                 r.Why = "players have built there (SkipIfPlayerBuilt)";
                 return r;
             }
+
+            // 1a. Spawn guard (0.2.3): a creature tied to a spawner that stays is that spawner's, wherever it stands. A
+            // runestone's boar that wandered into a troll cave's footprint was deleted, and its spawn point, seeing its
+            // creature gone, made another. Every creature spawner in the 3x3 zones that is not being wiped keeps its own.
+            var wiping = new HashSet<ZDOID>();
+            foreach (var zdo in wipe) wiping.Add(zdo.m_uid);
+            var guarded = new HashSet<ZDOID>();
+            foreach (var zdo in all)
+            {
+                if (wiping.Contains(zdo.m_uid) || (KindOf(zdo.GetPrefab()) & PrefabKind.Spawner) == 0) continue;
+                ZDOID mine = zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Spawned);
+                if (!mine.IsNone()) guarded.Add(mine);
+            }
+            if (guarded.Count > 0)
+                for (int i = wipe.Count - 1; i >= 0; i--)
+                {
+                    if (!guarded.Contains(wipe[i].m_uid)) continue;
+                    r.Keep(wipe[i].GetPrefab());
+                    r.SparedCreatures++;
+                    wipe.RemoveAt(i);
+                }
 
             // 1b. The creatures the location's spawners made, wherever they stand now. A troll that followed a player out
             // of its cave is outside the footprint, so the sweep above never sees it; the rebuilt spawner has no link to
@@ -542,6 +573,8 @@ namespace RavenIron.Restless
                 if (go.GetComponent<Character>() != null) k |= PrefabKind.Character;
                 if (go.GetComponent<ItemDrop>() != null) k |= PrefabKind.Item;
                 if (go.GetComponent<Piece>() != null) k |= PrefabKind.Piece;
+                if (go.GetComponentInChildren<CreatureSpawner>(true) != null || go.GetComponentInChildren<SpawnArea>(true) != null)
+                    k |= PrefabKind.Spawner;
                 if ((k & PrefabKind.Piece) != 0 || go.GetComponent<WearNTear>() != null || go.GetComponent<Destructible>() != null)
                     k |= PrefabKind.Structure;
             }
