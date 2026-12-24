@@ -64,31 +64,91 @@ namespace RavenIron.Restless
         /// <summary>The largest radius `restless reset &lt;radius&gt;` accepts, in metres.</summary>
         public const float MaxCommandRadius = 5000f;
 
+        /// <summary>What the console and chat commands can ask for. Only status and reset take a radius.</summary>
+        public static readonly string[] Verbs = { "status", "reset", "next", "preview", "protect", "unprotect", "reload" };
+
         /// <summary>
-        /// Reads the console arguments after `restless`: an optional "reset" and an optional radius, in either order.
+        /// Reads the console arguments after `restless`: an optional verb and an optional radius, in either order.
         /// No radius means 0 (the single nearest location). False, with a message, for anything else.
         /// </summary>
-        public static bool ParseCommand(string[] args, out bool reset, out float radius, out string error)
+        public static bool ParseCommand(string[] args, out string verb, out float radius, out string error)
         {
-            reset = false; radius = 0; error = null;
+            verb = null; radius = 0; error = null;
             for (int i = 1; i < args.Length; i++)
             {
                 string a = args[i].Trim();
                 if (a.Length == 0) continue;
-                if (string.Equals(a, "reset", StringComparison.OrdinalIgnoreCase)) { reset = true; continue; }
-                if (string.Equals(a, "status", StringComparison.OrdinalIgnoreCase)) continue;
-                if (float.TryParse(a, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var r)
+                string known = Array.Find(Verbs, v => string.Equals(v, a, StringComparison.OrdinalIgnoreCase));
+                if (known != null && verb == null) { verb = known; continue; }
+                if (radius <= 0 && float.TryParse(a, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var r)
                     && r > 0 && !float.IsInfinity(r))
                 {
-                    if (r > MaxCommandRadius) { error = $"the radius can be at most {MaxCommandRadius:0} m"; return false; }
+                    if (r > MaxCommandRadius) { error = $"the radius can be at most {MaxCommandRadius:0} m"; break; }
                     radius = r;
                     continue;
                 }
-                error = "usage: restless [radius] | restless reset [radius]";
-                return false;
+                error = ConsoleUsage;
+                break;
             }
-            return true;
+            verb = verb ?? "status";
+            if (error == null && radius > 0 && verb != "status" && verb != "reset") error = $"`{verb}` takes no radius";
+            return error == null;
         }
+
+        public const string ConsoleUsage =
+            "usage: restless [radius] | restless reset [radius] | restless next | restless preview | restless protect | restless unprotect | restless reload";
+
+        /// <summary>
+        /// A place's own small shift, so neighbours first seen in the same moment do not all come due in the same moment.
+        /// Always the same for the same zone and world, from -percent to +percent, returned as a factor around 1.
+        /// </summary>
+        public static double ShiftFactor(int zoneX, int zoneY, int worldSeed, double percent)
+        {
+            if (!(percent > 0)) return 1;
+            unchecked
+            {
+                uint h = 2166136261;
+                foreach (int v in new[] { zoneX, zoneY, worldSeed })
+                    for (int i = 0; i < 4; i++) { h ^= (byte)(v >> (8 * i)); h *= 16777619; }
+                h ^= h >> 15; h *= 2246822519; h ^= h >> 13; h *= 3266489917; h ^= h >> 16;
+                return 1 + (h / (double)uint.MaxValue * 2 - 1) * Math.Min(percent, 90) / 100;
+            }
+        }
+
+        /// <summary>
+        /// "GoblinCamp2:15, Mistlands_DvergrBossEntrance1:60" -> days per kind of location. Entries that cannot be read
+        /// are left out and handed back in <paramref name="bad"/>, so the log can name them.
+        /// </summary>
+        public static Dictionary<string, double> ParseDays(string csv, out List<string> bad)
+        {
+            var days = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            bad = new List<string>();
+            foreach (var raw in (csv ?? "").Split(','))
+            {
+                string entry = raw.Trim();
+                if (entry.Length == 0) continue;
+                int colon = entry.LastIndexOf(':');
+                string name = colon > 0 ? entry.Substring(0, colon).Trim() : "";
+                if (name.Length > 0 && double.TryParse(entry.Substring(colon + 1).Trim(), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var d) && d >= 0.1 && d <= 1000) days[name] = d;
+                else bad.Add(entry);
+            }
+            return days;
+        }
+
+        /// <summary>
+        /// Does a gravestone in a due place still hold its reset back? For at most one more full count, so a stone nobody
+        /// ever collects cannot keep a place empty for good. (The stone itself is never removed.)
+        /// </summary>
+        public static bool GravestoneHolds(long stampSeconds, double nowSeconds, double intervalDays, double dayLengthSeconds) =>
+            nowSeconds - stampSeconds < 2 * intervalDays * dayLengthSeconds;
+
+        /// <summary>
+        /// Is what players built in a place a base, which holds its reset back, or odds and ends, which stay standing while
+        /// the place resets around them? A bed, ward, portal or chest is always a base.
+        /// </summary>
+        public static bool IsBase(int builtPieces, int baseMarkers, int smallBuildLimit) =>
+            baseMarkers > 0 || builtPieces > smallBuildLimit;
 
         /// <summary>
         /// The mod that resets this location itself, or null. OreMines (blacks7ar.OreMines, 1.2.1 decompiled 2026-11-20)
@@ -104,13 +164,14 @@ namespace RavenIron.Restless
         }
 
         public const string ChatUsage =
-            "usage in chat: /kick restless | /kick restless-200 | /kick restless-reset | /kick restless-reset-200 | /kick restless-reload";
+            "usage in chat: /kick restless | /kick restless-200 | /kick restless-reset | /kick restless-reset-200 | /kick restless-next | " +
+            "/kick restless-preview | /kick restless-protect | /kick restless-unprotect | /kick restless-reload";
 
         /// <summary>
         /// Reads the one word a vanilla `kick` carries to the server (the client sends only args[1]), so an admin with no
         /// mod can type `/kick restless-reset-200` in chat. False when the word is not ours, which leaves the kick to
         /// vanilla: "restless" alone, or "restless" then '-' or ':' and parts. "restlessbob" is a player's name, not ours.
-        /// True with verb "status", "reset" or "reload", or with an error to show the admin.
+        /// True with one of <see cref="Verbs"/>, or with an error to show the admin.
         /// </summary>
         public static bool ParseChatWord(string word, out string verb, out float radius, out string error)
         {
@@ -123,20 +184,10 @@ namespace RavenIron.Restless
             if (rest.Length > 0 && rest[0] != '-' && rest[0] != ':') return false;
 
             var parts = rest.Split(new[] { '-', ':' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 1 && string.Equals(parts[0], "reload", StringComparison.OrdinalIgnoreCase))
-            {
-                verb = "reload";
-                return true;
-            }
             var args = new string[parts.Length + 1];
             args[0] = tag;
             Array.Copy(parts, 0, args, 1, parts.Length);
-            if (!ParseCommand(args, out bool reset, out radius, out error))
-            {
-                if (error != null && error.StartsWith("usage")) error = ChatUsage;
-                return true;
-            }
-            verb = reset ? "reset" : "status";
+            if (!ParseCommand(args, out verb, out radius, out error) && error == ConsoleUsage) error = ChatUsage;
             return true;
         }
 
@@ -146,5 +197,10 @@ namespace RavenIron.Restless
         /// tested on a server, it rebuilds whole, its door seals again and the Queen comes back.
         /// </summary>
         public const string DefaultExclude = "Hildir_crypt, Hildir_cave, Hildir_plainsfortress";
+
+        public const string DefaultDungeonRumours =
+            "Something shuffles in the dark below. | The dead do not stay swept away. | A cold breath rises from an old door nearby.";
+        public const string DefaultOutdoorRumours =
+            "Smoke rises again where the fires went out. | Old ground nearby has found new masters.";
     }
 }

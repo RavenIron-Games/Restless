@@ -1,63 +1,46 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <!-- One DLL for the server and, for an admin who wants `restless` in F5, the client. Compiled against libs-Tools' current
+       game set beside this repo; private game members are reached the way every Wubarrk mod does it (AssemblyPublicizer). -->
   <PropertyGroup>
     <TargetFramework>net472</TargetFramework>
     <AssemblyName>Restless</AssemblyName>
     <RootNamespace>RavenIron.Restless</RootNamespace>
-    <Version>0.2.3</Version>
-    <LangVersion>latest</LangVersion>
+    <Version>0.3.0</Version>
+    <LangVersion>12</LangVersion>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Company>Raven Iron</Company>
     <Product>Restless</Product>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <Deterministic>true</Deterministic>
-    <DeterministicSourcePaths>true</DeterministicSourcePaths>
+    <DebugType>portable</DebugType>
+    <!-- Every package ships the PDB that matches its DLL, and neither may carry a home folder (libs-Tools/pdb_match.py). -->
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/..'))=Restless,$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../../libs-Tools'))=libs-Tools,$(NuGetPackageRoot)=/_/nuget/</PathMap>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <!-- ServerSync.cs is written with nullable marks; Restless is not. -->
+    <NoWarn>$(NoWarn);CS8632</NoWarn>
+    <UseSharedCompilation>false</UseSharedCompilation>
+    <LibsTools Condition="'$(LibsTools)' == ''">$(MSBuildThisFileDirectory)../../libs-Tools</LibsTools>
+    <Game>$(LibsTools)/1.0/server</Game>
   </PropertyGroup>
 
   <ItemGroup>
-    <SourceRoot Include="$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..'))" />
-  </ItemGroup>
-
-  <!-- Shared libs folder at the repo root, populated by tools\fetch-libs.ps1 (gitignored). -->
-  <PropertyGroup>
-    <LibsDir>$(MSBuildThisFileDirectory)..\libs</LibsDir>
-  </PropertyGroup>
-
-  <Target Name="CheckLibs" BeforeTargets="BeforeBuild">
-    <Error Condition="!Exists('$(LibsDir)\assembly_valheim_publicized.dll')"
-           Text="libs\ is missing or empty. Run tools\fetch-libs.ps1 to populate it from your Valheim install." />
-  </Target>
-
-  <ItemGroup>
-    <Reference Include="assembly_valheim">
-      <HintPath>$(LibsDir)\assembly_valheim_publicized.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="assembly_utils">
-      <HintPath>$(LibsDir)\assembly_utils_publicized.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="SoftReferenceableAssets">
-      <HintPath>$(LibsDir)\SoftReferenceableAssets.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="UnityEngine">
-      <HintPath>$(LibsDir)\UnityEngine.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="UnityEngine.CoreModule">
-      <HintPath>$(LibsDir)\UnityEngine.CoreModule.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="BepInEx">
-      <HintPath>$(LibsDir)\BepInEx.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
-    <Reference Include="0Harmony">
-      <HintPath>$(LibsDir)\0Harmony.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
+    <!-- The studio's one shared copy, never a private one. -->
+    <Compile Include="$(LibsTools)/ServerSync.cs" Link="ServerSync.cs" />
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.1" PrivateAssets="all" />
+    <Reference Include="BepInEx"><HintPath>$(LibsTools)/BepInEx.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(LibsTools)/0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="assembly_valheim"><HintPath>$(Game)/assembly_valheim.dll</HintPath><Publicize>true</Publicize><Private>false</Private></Reference>
+    <Reference Include="assembly_utils"><HintPath>$(Game)/assembly_utils.dll</HintPath><Publicize>true</Publicize><Private>false</Private></Reference>
+    <Reference Include="SoftReferenceableAssets"><HintPath>$(Game)/SoftReferenceableAssets.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Splatform"><HintPath>$(Game)/Splatform.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.TextMeshPro"><HintPath>$(Game)/Unity.TextMeshPro.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UI"><HintPath>$(Game)/UnityEngine.UI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine"><HintPath>$(Game)/UnityEngine.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.PhysicsModule"><HintPath>$(Game)/UnityEngine.PhysicsModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(Game)/UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
 
 </Project>

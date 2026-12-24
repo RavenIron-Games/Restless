@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.3.0] - Smarter and smoother
+
+**When a place resets**
+
+- The days count from a place's last visit, not from the first time somebody came near. A place nobody has been in since it
+  was last fresh does not reset. Places already counting when you update are treated as visited once.
+- Due places refill while the server is empty, or while every player is at least `QuietDistance` (500 m) away. A player
+  coming within `TriggerDistance` stays as the last resort.
+- Each place's days are shifted by up to `SpreadPercent` (15%), so a neighbourhood does not refill all at once. While
+  players are online, at least `MinSecondsBetweenResets` (30) pass between two resets.
+- `DaysPerPlace`: a number of days for a single kind of place, for example `GoblinCamp2:15`.
+
+**What it protects**
+
+- A place with a player's gravestone in it waits, for at most one more full count. The stone always stays.
+- Only a base holds a reset back: a bed, ward, portal or chest, or more than `SmallBuildLimit` (10) pieces. A torch or two
+  stays standing and the place resets around it. Before, a single piece held the whole place back.
+- `restless protect` keeps the one place you are standing at from ever resetting; `restless unprotect` undoes it.
+- A place is rebuilt before the old one is removed. If the rebuild fails, or a player walks in, the place stays as it was.
+  Before, a rebuild that failed could lose the place for good.
+
+**Smoother**
+
+- All the work runs in small steps, a few milliseconds a frame (`MsPerFrame`): places load in the background, and dungeons
+  are rebuilt room by room. If another mod changes how dungeons are made, the rebuild itself runs in one go and the log says so.
+- Kinds of place are read while the server is empty, and rooms only for places that reset.
+
+**New for admins**
+
+- `restless next` lists what is due soonest and what holds it back. `restless preview` says what a reset here would remove
+  and keep, without doing it. Both, and `protect`, also work from chat: `/kick restless-next`.
+- `Rumours` (off by default): a short line at the top left when a player next comes near a place that has filled up again.
+- Settings are the server's and are sent to anybody who has the mod. Players without it can still join.
+
+**Fixed**
+
+- Frost caves gained another set of bones with every reset.
+- A wild rock or plant of a kind the location also places was removed by a reset and never came back.
+- Resetting the same place twice within a few seconds could make a new object vanish.
+
 ## 0.2.3
 
 - **Spawn guard: a reset no longer takes another place's spawners or their creatures.** Above ground, a troll cave, fuling

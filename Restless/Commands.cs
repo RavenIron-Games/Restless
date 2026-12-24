@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Text;
 using HarmonyLib;
@@ -10,14 +11,16 @@ namespace RavenIron.Restless
     /// Admin console commands, F5:
     ///   restless              the location you are at: whether it resets, and when
     ///   restless 200          every location within 200 m: whether each resets, and when
+    ///   restless next         the places due soonest, and what holds any of them back
+    ///   restless preview      what a reset here would remove and keep, without doing it
     ///   restless reset        reset the nearest location that can reset (within 40 m of its edge)
     ///   restless reset 200    reset every one within 200 m
+    ///   restless protect      this one place never resets; `restless unprotect` undoes it
     ///   restless reload       re-read the server's .cfg now (it also re-reads itself within 3 s of being saved)
     /// The client forwards the verb, the radius and its position; the server checks the adminlist itself.
-    /// With no mod on the client, the same commands go through vanilla's `kick` in chat (see Patch_Kick):
-    ///   /kick restless   /kick restless-200   /kick restless-reset   /kick restless-reset-200   /kick restless-reload
-    /// Resets are queued and run one every half second, so a big radius never stalls the server, and the asker
-    /// gets one summary when the batch is done.
+    /// With no mod on the client, the same commands go through vanilla's `kick` in chat (see Patch_Kick), joined with '-':
+    ///   /kick restless   /kick restless-200   /kick restless-next   /kick restless-reset-200   and so on
+    /// Every command runs in the Worker, so a big radius never stalls the server; the answer comes when it is done.
     /// </summary>
     internal static class Commands
     {
@@ -25,8 +28,8 @@ namespace RavenIron.Restless
         private const string ReplyRpc = "Restless_Reply";
         private const float NearestRange = 40f;
         private const int MaxListed = 25;
-        private const float PumpSeconds = 0.5f;
-        private const int MaxTerrainWaits = 40; // 20 s of a zone's terrain not being ready
+        private const int MaxNext = 10;
+        private const float BatchSeconds = 0.5f; // between two resets of one command
 
         internal static void Register(ZRoutedRpc rpc)
         {
@@ -38,7 +41,6 @@ namespace RavenIron.Restless
             });
             _chatSenders.Clear();
             rpc.Register<string>(ReplyRpc, OnReply);
-            Batches.Clear();
         }
 
         [HarmonyPatch(typeof(Terminal), nameof(Terminal.InitTerminal))]
@@ -47,7 +49,7 @@ namespace RavenIron.Restless
             private static void Postfix()
             {
                 new Terminal.ConsoleCommand("restless",
-                    "Restless (admins only): restless [radius] = what resets here or within radius m | restless reset [radius] = reset the nearest, or all within radius m | restless reload = re-read the server's config now",
+                    "Restless (admins only): restless [radius] = what resets here or within radius m | restless next = what is due soonest | restless preview = what a reset here would do | restless reset [radius] = reset the nearest, or all within radius m | restless protect / unprotect = this one place never resets | restless reload = re-read the server's config now",
                     (Terminal.ConsoleEvent)(args =>
                     {
                         if (ZRoutedRpc.instance == null || Player.m_localPlayer == null)
@@ -55,18 +57,13 @@ namespace RavenIron.Restless
                             args.Context.AddString("Restless: join a world first.");
                             return;
                         }
-                        if (args.Args.Length == 2 && string.Equals(args.Args[1].Trim(), "reload", StringComparison.OrdinalIgnoreCase))
-                        {
-                            ZRoutedRpc.instance.InvokeRoutedRPC(CmdRpc, "reload", Player.m_localPlayer.transform.position, 0f);
-                            return;
-                        }
-                        if (!Rules.ParseCommand(args.Args, out bool reset, out float radius, out string error))
+                        if (!Rules.ParseCommand(args.Args, out string verb, out float radius, out string error))
                         {
                             args.Context.AddString("Restless: " + error);
                             return;
                         }
                         // The target-less overload routes to the server. (GetServerPeerID is private in the real assembly.)
-                        ZRoutedRpc.instance.InvokeRoutedRPC(CmdRpc, reset ? "reset" : "status", Player.m_localPlayer.transform.position, radius);
+                        ZRoutedRpc.instance.InvokeRoutedRPC(CmdRpc, verb, Player.m_localPlayer.transform.position, radius);
                     }));
             }
         }
@@ -134,10 +131,11 @@ namespace RavenIron.Restless
         private static void OnCommand(long sender, string verb, Vector3 pos, float radius)
         {
             if (ZNet.instance == null || !ZNet.instance.IsServer()) return;
-            string reply;
-            try { reply = Handle(sender, verb, pos, radius); }
-            catch (Exception e) { reply = "Restless: that failed on the server: " + e.Message; Plugin.Log.LogError(e); }
-            if (reply != null) Reply(sender, reply);
+            if (!IsAdmin(sender)) { Reply(sender, "Restless: admins only."); return; }
+            if (verb == "reload") { Reply(sender, "Restless: " + ConfigWatch.ReloadFile("restless reload")); return; }
+            if (!Director.Ready) { Reply(sender, "Restless: the world is still loading."); return; }
+            Worker.Run($"`restless {verb}`", Handle(sender, verb, pos, Mathf.Clamp(radius, 0f, Rules.MaxCommandRadius)), first: true,
+                onError: e => Reply(sender, "Restless: that failed on the server: " + e.Message));
         }
 
         private static bool IsAdmin(long sender)
@@ -148,158 +146,188 @@ namespace RavenIron.Restless
             return peer != null && ZNet.instance.IsAdmin(peer.m_socket.GetHostName());
         }
 
-        private static string Handle(long sender, string verb, Vector3 pos, float radius)
+        private static IEnumerator Handle(long sender, string verb, Vector3 pos, float radius)
         {
-            if (!IsAdmin(sender)) return "Restless: admins only.";
-            if (verb == "reload") return "Restless: " + ConfigWatch.ReloadFile("restless reload");
-            radius = Mathf.Clamp(radius, 0f, Rules.MaxCommandRadius);
-            bool reset = verb == "reset";
+            void Say(string text) => Reply(sender, "Restless: " + text);
 
-            if (radius <= 0f)
-            {
-                var site = Nearest(pos, eligibleOnly: reset);
-                if (site == null)
-                    return reset ? $"Restless: no location that resets within {NearestRange:0} m of you."
-                                 : $"Restless: no generated location within {NearestRange:0} m of you.";
-                if (!reset) return "Restless: " + StatusLine(site);
-                Enqueue(sender, new List<Resetter.Site> { site }, single: true);
-                return null; // the batch answers when it has run
-            }
+            if (verb == "next") { yield return Next(Say); yield break; }
 
-            var sites = Within(pos, radius);
-            if (!reset)
+            var sites = new List<Resetter.Site>();
+            yield return Within(pos, radius > 0f ? radius : 0f, sites);
+
+            if (radius > 0f)
             {
-                if (sites.Count == 0) return $"Restless: no generated location within {radius:0} m.";
-                var sb = new StringBuilder($"Restless: {sites.Count} location(s) within {radius:0} m:");
-                int shown = 0;
-                foreach (var s in sites)
+                if (sites.Count == 0) { Say($"no generated location within {radius:0} m."); yield break; }
+                if (verb != "reset")
                 {
-                    if (shown++ == MaxListed) { sb.Append($"\n  ...and {sites.Count - MaxListed} more."); break; }
-                    sb.Append("\n  ").Append(StatusLine(s));
+                    var sb = new StringBuilder($"{sites.Count} location(s) within {radius:0} m:");
+                    for (int i = 0; i < sites.Count && i < MaxListed; i++)
+                    {
+                        sb.Append("\n  ").Append(StatusLine(sites[i]));
+                        yield return null;
+                    }
+                    if (sites.Count > MaxListed) sb.Append($"\n  ...and {sites.Count - MaxListed} more.");
+                    Say(sb.ToString());
+                    yield break;
                 }
-                return sb.ToString();
+                var able = sites.FindAll(s => Resetter.Eligible(s.Kind, out _) == true);
+                if (able.Count == 0) { Say($"nothing within {radius:0} m resets."); yield break; }
+                Say($"resetting {able.Count} location(s) within {radius:0} m, one after another. A summary follows.");
+                yield return ResetAll(able, Say);
+                yield break;
             }
 
-            var eligible = sites.FindAll(s => Resetter.Eligible(s.Location, out _) == true);
-            if (eligible.Count == 0) return $"Restless: nothing within {radius:0} m resets.";
-            Enqueue(sender, eligible, single: false);
-            return $"Restless: resetting {eligible.Count} location(s) within {radius:0} m, one every {PumpSeconds:0.#} s. A summary follows.";
+            // The nearest one. For a reset or a preview, locations that never reset are passed over, so a ruin next door cannot win.
+            bool needsAble = verb == "reset" || verb == "preview" || verb == "protect";
+            var site = Nearest(pos, sites, needsAble);
+            if (site == null)
+            {
+                Say(needsAble ? $"no location that resets within {NearestRange:0} m of you." : $"no generated location within {NearestRange:0} m of you.");
+                yield break;
+            }
+            switch (verb)
+            {
+                case "reset": yield return ResetOne(site, Say); break;
+                case "preview": yield return Preview(site, Say); break;
+                case "protect": Say(Protect(site, true)); break;
+                case "unprotect": Say(Protect(site, false)); break;
+                default: Say(StatusLine(site)); break;
+            }
         }
+
+        private static string Where(Resetter.Site site) => $"{site.Name} in zone {site.Zone}";
 
         private static string StatusLine(Resetter.Site site)
         {
-            string where = $"{site.Name} in zone {site.Zone}";
-            bool? eligible = Resetter.Eligible(site.Location, out string why);
+            string where = Where(site);
+            bool? eligible = Resetter.Eligible(site.Kind, out string why);
             if (eligible == null) return $"{where}: its prefab could not be read.";
             if (eligible == false) return $"{where} never resets: {why}.";
-            long stamp = Resetter.GetStamp(site);
-            if (stamp == Rules.Unstamped) return $"{where} resets ({why}); not seen yet, its count starts when a player comes near.";
-            double since = Rules.DaysSince(stamp, Plugin.Now, Plugin.DayLength);
-            double left = Math.Max(0, Plugin.ResetAfterDays.Value - since);
-            return $"{where} resets ({why}): last reset or first seen {since:0.0} days ago, due in {left:0.0} days.";
+            double? left = Director.DaysLeft(site, out string waits);
+            if (left == null) return $"{where} resets ({why}), but is not counting: {waits}.";
+            double since = Rules.DaysSince(Resetter.GetStamp(site), Plugin.Now, Plugin.DayLength);
+            return $"{where} resets ({why}): last visit {since:0.0} days ago, " + (left > 0 ? $"due in {left:0.0} days." : "due now.");
         }
 
-        // ---- the reset queue ------------------------------------------------------------------------------------------
-
-        private sealed class Batch
+        private static string Protect(Resetter.Site site, bool on)
         {
-            public long Sender;
-            public bool Single;
-            public readonly Queue<Resetter.Site> Sites = new Queue<Resetter.Site>();
-            public int Reset, Skipped, Waits;
-            public readonly List<string> Notes = new List<string>();
+            var state = Resetter.GetState(site);
+            bool was = (state & Resetter.State.Protected) != 0;
+            if (was == on) return $"{Where(site)} {(on ? "is protected already" : "was not protected")}.";
+            Resetter.SetState(site.Proxy, on ? state | Resetter.State.Protected : state & ~Resetter.State.Protected);
+            Plugin.Log.LogInfo($"{Where(site)} is {(on ? "protected" : "no longer protected")} (admin).");
+            return on ? $"{Where(site)} is protected: it never resets until `restless unprotect`." : $"{Where(site)} is no longer protected.";
         }
 
-        private static readonly Queue<Batch> Batches = new Queue<Batch>();
-        private static float _nextPump;
+        // ---- looking ahead --------------------------------------------------------------------------------------------
 
-        private static void Enqueue(long sender, List<Resetter.Site> sites, bool single)
+        private static IEnumerator Next(Action<string> say)
         {
-            var b = new Batch { Sender = sender, Single = single };
-            foreach (var s in sites) b.Sites.Enqueue(s);
-            Batches.Enqueue(b);
+            var counting = new List<KeyValuePair<double, Resetter.Site>>();
+            int fresh = 0, guarded = 0;
+            foreach (var zone in new List<Vector2s>(ZoneSystem.instance.m_locationInstances.Keys))
+            {
+                if (!ZoneSystem.instance.m_locationInstances.TryGetValue(zone, out var inst) || !inst.m_placed || inst.m_location == null) continue;
+                if (Resetter.Eligible(Shapes.KindOf(inst.m_location), out _) != true) continue;
+                var site = Resetter.FindSite(zone);
+                yield return null;
+                if (site == null) continue;
+                if (Director.DaysLeft(site, out _) is double left) counting.Add(new KeyValuePair<double, Resetter.Site>(left, site));
+                else if (Resetter.Has(site, Resetter.State.Protected)) guarded++;
+                else if (Resetter.Has(site, Resetter.State.Fresh)) fresh++;
+            }
+            counting.Sort((a, b) => a.Key.CompareTo(b.Key));
+            var sb = new StringBuilder($"{counting.Count} place(s) counting, {fresh} untouched, {guarded} protected.");
+            for (int i = 0; i < counting.Count && i < MaxNext; i++)
+            {
+                var site = counting[i].Value;
+                Vector3 p = site.Pos;
+                sb.Append($"\n  {site.Name} at ({p.x:0}, {p.z:0}): {(counting[i].Key > 0 ? $"in {counting[i].Key:0.0} days" : "due now")}");
+                var holds = new List<string>();
+                yield return Holds(site, holds, null);
+                if (holds.Count > 0) sb.Append("; waits, " + string.Join(" and ", holds.ToArray()));
+            }
+            say(sb.ToString());
         }
 
-        /// <summary>Called from Plugin.Update: at most one reset every PumpSeconds.</summary>
-        internal static void Pump()
+        /// <summary>Everything that would hold a reset of this place back right now, in words.</summary>
+        private static IEnumerator Holds(Resetter.Site site, List<string> holds, Resetter.Survey into)
         {
-            if (Batches.Count == 0 || Time.time < _nextPump) return;
-            _nextPump = Time.time + PumpSeconds;
-            if (ZNet.instance == null || !ZNet.instance.IsServer()) { Batches.Clear(); return; }
-
-            var b = Batches.Peek();
-            if (b.Sites.Count == 0) { Finish(Batches.Dequeue()); return; }
-
-            var queued = b.Sites.Peek();
-            // Look the site up again: the world may have moved on since the command (another reset, a new proxy).
-            var site = Resetter.FindSite(queued.Zone);
-            string where = $"{queued.Name} in zone {queued.Zone}";
-            if (site == null) { b.Sites.Dequeue(); Skip(b, $"{where}: no longer found"); return; }
-
-            foreach (var pz in ZNet.instance.GetAllCharacterZDOS())
-                if (Resetter.Contains(site, pz.GetPosition(), 2f))
+            var survey = into ?? new Resetter.Survey();
+            using (var held = new HeldPrefab(site.Kind))
+            {
+                if (site.Shape.Shape == Shape.GroundGenerator && !site.Shape.RoomsRead)
                 {
-                    b.Sites.Dequeue();
-                    Skip(b, $"{where}: {pz.GetString(ZDOVars.s_playerName, "a player")} is inside it");
-                    return;
+                    yield return held.Load(withRooms: true);
+                    if (held.Ready) yield return Shapes.ReadRooms(site.Kind, held);
                 }
-
-            var r = Resetter.Reset(site, Plugin.Now);
-            if (r.Waiting && b.Waits++ < MaxTerrainWaits) return; // same site again next pump
-            b.Sites.Dequeue();
-            b.Waits = 0;
-            Plugin.Report(r, site, "admin");
-            if (r.Done)
-            {
-                b.Reset++;
-                if (b.Single) b.Notes.Add($"reset {where}: removed {r.Deleted}, kept {r.Kept}, respawned {r.Spawned}");
             }
-            else Skip(b, $"{where}: {r.Why}");
+            yield return Resetter.LookOver(site, survey);
+            if (Director.Blocker(site, Plugin.SafeDistance.Value) is string who) holds.Add($"{who} is close by");
+            if (survey.IsBase && Plugin.SkipIfPlayerBuilt.Value) holds.Add($"players have a base there ({survey.BuiltPieces} pieces)");
+            if (survey.Gravestones > 0 && Rules.GravestoneHolds(Resetter.GetStamp(site), Plugin.Now, Director.DaysFor(site), Plugin.DayLength))
+                holds.Add("a player's gravestone is there");
         }
 
-        private static void Skip(Batch b, string note)
+        private static IEnumerator Preview(Resetter.Site site, Action<string> say)
         {
-            b.Skipped++;
-            b.Notes.Add((b.Single ? "did not reset " : "skipped ") + note);
+            var holds = new List<string>();
+            var survey = new Resetter.Survey();
+            yield return Holds(site, holds, survey);
+            say($"{Where(site)}, nothing was changed. A reset would\n  remove {survey.Wipe.Count}: {survey.WipeSummary(12)}\n  keep {survey.Kept}: {survey.KeptSummary(12)}" +
+                (holds.Count > 0 ? "\n  Now it would wait: " + string.Join(" and ", holds.ToArray()) + "." : ""));
         }
 
-        private static void Finish(Batch b)
+        // ---- resets on command ----------------------------------------------------------------------------------------
+
+        private static IEnumerator Try(Resetter.Site site, Resetter.Result r)
         {
-            if (b.Single)
+            if (Resetter.Has(site, Resetter.State.Protected)) { r.Why = "it is protected (restless unprotect)"; yield break; }
+            if (Director.Inside(site) is string who) { r.Why = $"{who} is inside it"; yield break; }
+            yield return Resetter.Reset(site.Zone, Director.Inside, waitForGravestones: false, r);
+            Director.Report(r, "admin");
+        }
+
+        private static IEnumerator ResetOne(Resetter.Site site, Action<string> say)
+        {
+            var r = new Resetter.Result();
+            yield return Try(site, r);
+            say(r.Done ? $"reset {Where(site)}: removed {r.Survey.Wipe.Count}, kept {r.Survey.Kept}, rebuilt {r.Spawned}." : $"did not reset {Where(site)}: {r.Why}.");
+        }
+
+        private static IEnumerator ResetAll(List<Resetter.Site> sites, Action<string> say)
+        {
+            int done = 0;
+            var notes = new List<string>();
+            foreach (var site in sites)
             {
-                Reply(b.Sender, "Restless: " + (b.Notes.Count > 0 ? b.Notes[0] : "nothing happened") + ".");
-                return;
+                var r = new Resetter.Result();
+                yield return Try(site, r);
+                if (r.Done) done++; else notes.Add($"skipped {Where(site)}: {r.Why}");
+                yield return Worker.Later(BatchSeconds);
             }
-            var sb = new StringBuilder($"Restless: done. Reset {b.Reset}, skipped {b.Skipped}.");
-            int shown = 0;
-            foreach (var n in b.Notes)
-            {
-                if (shown++ == MaxListed) { sb.Append($"\n  ...and {b.Notes.Count - MaxListed} more."); break; }
-                sb.Append("\n  ").Append(n);
-            }
-            Reply(b.Sender, sb.ToString());
+            var sb = new StringBuilder($"done. Reset {done}, skipped {notes.Count}.");
+            for (int i = 0; i < notes.Count && i < MaxListed; i++) sb.Append("\n  ").Append(notes[i]);
+            if (notes.Count > MaxListed) sb.Append($"\n  ...and {notes.Count - MaxListed} more.");
+            say(sb.ToString());
         }
 
         // ---- finding locations ----------------------------------------------------------------------------------------
 
         /// <summary>
-        /// The location closest to the point, within 40 m of its edge, or the dungeon you are standing in. With
-        /// eligibleOnly, locations that never reset are passed over, so a neighbouring ruin cannot win.
+        /// The location closest to the point, within 40 m of its edge, or the dungeon you are standing in.
         /// </summary>
-        private static Resetter.Site Nearest(Vector3 pos, bool eligibleOnly)
+        private static Resetter.Site Nearest(Vector3 pos, List<Resetter.Site> around, bool eligibleOnly)
         {
-            Vector2s c = ZoneSystem.GetZone(pos);
             Resetter.Site best = null;
             float bestD = float.MaxValue;
-            for (int dx = -1; dx <= 1; dx++)
-            for (int dy = -1; dy <= 1; dy++)
+            foreach (var site in around)
             {
-                var site = Resetter.FindSite(new Vector2s((short)(c.x + dx), (short)(c.y + dy)));
-                if (site == null) continue;
-                if (eligibleOnly && Resetter.Eligible(site.Location, out _) != true) continue;
-                if (pos.y > site.Pos.y + Resetter.InteriorAbove)
+                if (eligibleOnly && Resetter.Eligible(site.Kind, out _) != true) continue;
+                var foot = new Resetter.Footprint(site);
+                if (foot.IsInterior(pos))
                 {
-                    if (Resetter.Contains(site, pos, 2f)) return site;
+                    if (foot.Contains(pos, 2f)) return site;
                     continue;
                 }
                 Vector3 s = site.Pos;
@@ -309,22 +337,31 @@ namespace RavenIron.Restless
             return best;
         }
 
-        /// <summary>Every generated location whose centre is within the radius, nearest first.</summary>
-        private static List<Resetter.Site> Within(Vector3 pos, float radius)
+        /// <summary>
+        /// Every generated location whose centre is within the radius, nearest first, each kind of them read. Radius 0: the
+        /// ones in the 3x3 zones around the point.
+        /// </summary>
+        private static IEnumerator Within(Vector3 pos, float radius, List<Resetter.Site> into)
         {
-            var found = new List<KeyValuePair<float, Resetter.Site>>();
-            float r2 = radius * radius;
+            var found = new List<KeyValuePair<float, Vector2s>>();
+            Vector2s c = ZoneSystem.GetZone(pos);
             foreach (var kv in ZoneSystem.instance.m_locationInstances)
             {
                 if (!kv.Value.m_placed) continue;
                 Vector3 p = kv.Value.m_position;
                 float d2 = (p.x - pos.x) * (p.x - pos.x) + (p.z - pos.z) * (p.z - pos.z);
-                if (d2 > r2) continue;
-                var site = Resetter.FindSite(kv.Key);
-                if (site != null) found.Add(new KeyValuePair<float, Resetter.Site>(d2, site));
+                if (radius > 0f ? d2 > radius * radius : Math.Abs(kv.Key.x - c.x) > 1 || Math.Abs(kv.Key.y - c.y) > 1) continue;
+                found.Add(new KeyValuePair<float, Vector2s>(d2, kv.Key));
             }
             found.Sort((a, b) => a.Key.CompareTo(b.Key));
-            return found.ConvertAll(kv => kv.Value);
+            foreach (var f in found)
+            {
+                yield return null;
+                var site = Resetter.FindSite(f.Value);
+                if (site == null) continue;
+                if (site.Shape == null && Resetter.Eligible(site.Kind, out _) == null) yield return Shapes.Read(site.Kind);
+                into.Add(site);
+            }
         }
     }
 }

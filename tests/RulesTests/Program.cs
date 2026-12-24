@@ -31,7 +31,12 @@ Check("default include is fuling villages, charred fortresses, troll caves",
 Check("nothing is both included and excluded by default", !inc.Overlaps(defaults));
 
 // The console command: an optional "reset" and an optional radius, in either order.
-bool P(string line, out bool reset, out float radius, out string err) => Rules.ParseCommand(line.Split(' '), out reset, out radius, out err);
+bool P(string line, out bool reset, out float radius, out string err)
+{
+    bool ok = Rules.ParseCommand(line.Split(' '), out string verb, out radius, out err);
+    reset = verb == "reset";
+    return ok;
+}
 Check("bare command: status, nearest", P("restless", out var rs, out var rr, out _) && !rs && rr == 0);
 Check("reset alone", P("restless reset", out rs, out rr, out _) && rs && rr == 0);
 Check("radius alone lists", P("restless 200", out rs, out rr, out _) && !rs && rr == 200);
@@ -64,6 +69,41 @@ foreach (var mine in new[] { "BOM_FlintMine01", "BOM_FlintMine02", "BOM_CopperMi
 Check("vanilla locations are nobody else's", Rules.ResetByAnotherMod("Crypt3") == null && Rules.ResetByAnotherMod("TrollCave02") == null
     && Rules.ResetByAnotherMod("Mistlands_DvergrBossEntrance1") == null && Rules.ResetByAnotherMod(null) == null);
 Check("a BOM_ name without Mine is not a mine", Rules.ResetByAnotherMod("BOM_EikthyrKey") == null);
+
+// 0.3.0
+foreach (var verb in new[] { "next", "preview", "protect", "unprotect", "reload" })
+{
+    Check($"console: {verb}", Rules.ParseCommand(new[] { "restless", verb.ToUpperInvariant() }, out var got, out var rad, out _) && got == verb && rad == 0);
+    Check($"console: {verb} refuses a radius", !Rules.ParseCommand(new[] { "restless", verb, "50" }, out _, out _, out var why) && why.Contains(verb));
+    Check($"chat: {verb}", W("restless-" + verb, out var cv, out _, out var ce) && cv == verb && ce == null);
+    Check($"usage names {verb}", Rules.ConsoleUsage.Contains(verb) && Rules.ChatUsage.Contains(verb));
+}
+Check("two verbs are refused", !P("restless reset next", out _, out _, out _));
+
+double lo = 9, hi = 0, sum = 0; var kinds = new System.Collections.Generic.HashSet<int>(); int n = 0;
+for (int x = -80; x <= 80; x++) for (int y = -80; y <= 80; y++)
+{
+    double f = Rules.ShiftFactor(x, y, 12345, 15);
+    lo = Math.Min(lo, f); hi = Math.Max(hi, f); sum += f; n++; kinds.Add((int)(f * 1000));
+}
+Check($"shift stays within 15% ({lo:0.000} to {hi:0.000})", lo >= 0.85 && hi <= 1.15);
+Check("shift uses the whole range", lo < 0.855 && hi > 1.145 && kinds.Count > 290);
+Check("shift is even on average", Math.Abs(sum / n - 1) < 0.005);
+Check("shift is the same every time", Rules.ShiftFactor(-6, 29, 7, 15) == Rules.ShiftFactor(-6, 29, 7, 15));
+Check("shift differs between neighbours", Math.Abs(Rules.ShiftFactor(-6, 29, 7, 15) - Rules.ShiftFactor(-7, 29, 7, 15)) > 1e-6);
+Check("shift 0 is none", Rules.ShiftFactor(3, 4, 5, 0) == 1);
+
+var dd = Rules.ParseDays(" GoblinCamp2:15, Queen : 60.5 ,, broken, x:0, y:abc, :5", out var bad);
+Check("days per place are read", dd.Count == 2 && dd["goblincamp2"] == 15 && dd["Queen"] == 60.5);
+Check("days per place name what they could not read", bad.Count == 4);
+Check("no days per place", Rules.ParseDays("", out var none).Count == 0 && none.Count == 0 && Rules.ParseDays(null, out _).Count == 0);
+
+Check("a gravestone holds a place that has just come due", Rules.GravestoneHolds(1000, 1000 + 30 * Day, 30, Day));
+Check("a gravestone holds for at most one more count", !Rules.GravestoneHolds(1000, 1000 + 60 * Day, 30, Day));
+Check("a torch or two is no base", !Rules.IsBase(2, 0, 10) && !Rules.IsBase(10, 0, 10));
+Check("eleven pieces are a base", Rules.IsBase(11, 0, 10));
+Check("one bed is a base", Rules.IsBase(1, 1, 10));
+Check("limit 0: any piece is a base, none is not", Rules.IsBase(1, 0, 0) && !Rules.IsBase(0, 0, 0));
 
 Console.WriteLine($"{passed}/{passed + failed} passed");
 return failed == 0 ? 0 : 1;
