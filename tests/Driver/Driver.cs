@@ -47,15 +47,19 @@ public class Driver : BaseUnityPlugin
         h.Patch(AccessTools.Method(typeof(DungeonGenerator), "Save"), postfix: new HarmonyMethod(typeof(Driver), nameof(AfterSave)));
         h.Patch(AccessTools.Method(typeof(Resetter.Newborn), "Settle"), prefix: new HarmonyMethod(typeof(Driver), nameof(OnSettle)));
         h.Patch(AccessTools.Method(typeof(ZDOMan), nameof(ZDOMan.DestroyZDO)), prefix: new HarmonyMethod(typeof(Driver), nameof(OnDestroyed)));
+        h.Patch(AccessTools.Method(typeof(Resetter), "Remove"), prefix: new HarmonyMethod(typeof(Driver), nameof(RemoveBegins)), finalizer: new HarmonyMethod(typeof(Driver), nameof(RemoveEnds)));
         StartCoroutine(Guarded());
     }
 
     // Who removes an object a reset has just made? Resets and the driver itself are expected to; anything else is named.
     private static readonly HashSet<ZDOID> Made = new HashSet<ZDOID>();
+    private static bool _removing;
+    private static void RemoveBegins() => _removing = true;
+    private static void RemoveEnds() => _removing = false;
     private static void OnSettle(Resetter.Newborn __instance) { foreach (var z in __instance._all) Made.Add(z.Key); }
     private static void OnDestroyed(ZDO zdo)
     {
-        if (!Made.Remove(zdo.m_uid)) return;
+        if (!Made.Remove(zdo.m_uid) || _removing) return; // a stack trace per object would be counted as the reset's own time
         string by = string.Join(" < ", new System.Diagnostics.StackTrace().GetFrames().Skip(1).Select(f => f.GetMethod()).Where(m => m != null)
             .Select(m => $"{m.DeclaringType?.Name}.{m.Name}").Where(n => !n.Contains("DMD")).Take(6));
         if (by.Contains("Resetter") || by.Contains("Driver.")) return;
@@ -97,7 +101,7 @@ public class Driver : BaseUnityPlugin
     private static void AddDays(double d) => ZNet.instance.m_netTime += d * Plugin.DayLength;
     private static bool Fresh(Resetter.Site s) => s != null && Resetter.Has(s, Resetter.State.Fresh);
 
-    /// <summary>Everything the game made for this place, as prefab and position; creatures move and spawn, so they are left out.</summary>
+    /// <summary>Everything the game made for this place: prefab, position, turn, health, and a generator's list of rooms; creatures move and spawn, so they are left out.</summary>
     private Dictionary<string, int> Snapshot(string name)
     {
         var site = Site(name); var foot = new Resetter.Footprint(site); var found = new List<ZDO>(); var d = new Dictionary<string, int>();
@@ -108,9 +112,30 @@ public class Driver : BaseUnityPlugin
             // Sounds and effects are never saved and go by themselves after a few seconds (checked at the end, P2).
             if (go == null || z == _player || go.GetComponent<Character>() != null || !foot.Contains(p, 0f) || !go.GetComponent<ZNetView>().m_persistent) continue;
             string key = $"{go.name}@{Mathf.Round(p.x * 5)},{Mathf.Round(p.y * 5)},{Mathf.Round(p.z * 5)}";
+            Vector3 up = z.GetRotation() * Vector3.up, ahead = z.GetRotation() * Vector3.forward;
+            key += $"/{Mathf.Round(up.x * 20) + 0f},{Mathf.Round(up.y * 20) + 0f}/{Mathf.Round(ahead.x * 20) + 0f},{Mathf.Round(ahead.z * 20) + 0f}";
+            if (go.GetComponent<WearNTear>() != null) key += $"/{z.GetFloat(ZDOVars.s_health, -1f):0}";
+            if (go.GetComponent<DungeonGenerator>() != null) key += "/" + Rooms(z);
             d.TryGetValue(key, out var n); d[key] = n + 1;
         }
         return d;
+    }
+
+    /// <summary>A generator's saved rooms, which and where; rounded, as positions pass through a parent on their way.</summary>
+    private static string Rooms(ZDO z)
+    {
+        var bytes = z.GetByteArray(ZDOVars.s_roomData);
+        if (bytes == null) return "no rooms";
+        var read = new System.IO.BinaryReader(new System.IO.MemoryStream(bytes));
+        static string R(float f) => (Mathf.Round(f * 20) / 20 + 0f).ToString("0.00");
+        static string V(Vector3 v) => $"{R(v.x)} {R(v.y)} {R(v.z)}";
+        int n = read.ReadInt32(); var rooms = new List<string>();
+        for (int i = 0; i < n; i++)
+        {
+            int kind = read.ReadInt32(); Vector3 at = read.ReadVector3(); Quaternion turn = read.ReadQuaternion();
+            rooms.Add($"{kind} {V(at)} {V(turn * Vector3.forward)}");
+        }
+        return n + " rooms " + string.Join(";", rooms).GetStableHashCode();
     }
 
     private static string Differs(Dictionary<string, int> a, Dictionary<string, int> b)
@@ -205,6 +230,7 @@ public class Driver : BaseUnityPlugin
     private IEnumerator Run()
     {
         while (!Director.Ready) yield return new WaitForSeconds(1f);
+        Plugin.VerboseLogging.Value = true; // the longest step of every phase
         yield return null; _worst = 0; _slow = 0;
 
         // R: reading ahead on an empty server
@@ -375,6 +401,16 @@ public class Driver : BaseUnityPlugin
         }
         other.UnpatchSelf();
         Check("W4 split again without it", RoomByRoom.Splittable());
+        Check("W5 a location's own objects are made in pieces", InPieces.Allowed());
+        other.Patch(AccessTools.Method(typeof(ZoneSystem), "SpawnLocation"), postfix: new HarmonyMethod(typeof(Driver), nameof(Bystander)));
+        Check("W6 not when another mod listens to SpawnLocation; rooms still split", !InPieces.Allowed() && RoomByRoom.Splittable());
+        foreach (var name in here.Where(n => n == "GoblinCamp2" || n == "Mistlands_DvergrTownEntrance1" || n == "Crypt3"))
+        {
+            yield return Command("reset", Site(name).Pos, 0, said); yield return new WaitForSeconds(1f);
+            diff = Differs(_made[name], Snapshot(name));
+            Check($"W7 {name} is the same place that way too", said.Count == 1 && said[0].Contains("reset " + name) && diff == "", Line(said) + " " + diff);
+        }
+        other.UnpatchSelf();
 
         // U: rumours, and settings per kind
         Check("U1 no rumour unless switched on", Told.Count == 0, $"{Told.Count}");
@@ -403,7 +439,7 @@ public class Driver : BaseUnityPlugin
 
     private IEnumerator WithOtherMods(List<string> here)
     {
-        Note($"rebuilds are split here: {RoomByRoom.Splittable()}; settings: {Plugin.ResetAfterDays.Value} days, quiet {Plugin.QuietDistance.Value} m, {Plugin.MsPerFrame.Value} ms a frame, include {Plugin.Include.Value}");
+        Note($"rebuilds are split here: {RoomByRoom.Splittable()}, pieces too: {InPieces.Allowed()}; settings: {Plugin.ResetAfterDays.Value} days, quiet {Plugin.QuietDistance.Value} m, {Plugin.MsPerFrame.Value} ms a frame, include {Plugin.Include.Value}");
         foreach (var name in here)
         {
             Resetter.SetState(Site(name).Proxy, Resetter.State.None); Resetter.SetStamp(Site(name).Proxy, Plugin.Now); // as after a visit

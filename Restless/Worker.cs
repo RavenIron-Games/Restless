@@ -34,8 +34,10 @@ namespace RavenIron.Restless
             public int Frames;
             public double LongestMs, TotalMs;
             public string Phase = "", LongestPhase = "";
+            /// <summary>The longest step of every phase, for the verbose log.</summary>
+            public readonly Dictionary<string, double> Phases = new Dictionary<string, double>();
 
-            public void ResetCost() { Frames = 0; LongestMs = TotalMs = 0; Phase = LongestPhase = ""; }
+            public void ResetCost() { Frames = 0; LongestMs = TotalMs = 0; Phase = LongestPhase = ""; Phases.Clear(); }
         }
 
         private static readonly List<Job> Jobs = new List<Job>();
@@ -112,6 +114,7 @@ namespace RavenIron.Restless
                 double ms = watch.Elapsed.TotalMilliseconds;
                 job.TotalMs += ms;
                 if (ms > job.LongestMs) { job.LongestMs = ms; job.LongestPhase = job.Phase; }
+                if (!job.Phases.TryGetValue(job.Phase, out var most) || ms > most) job.Phases[job.Phase] = ms;
             }
 
             if (!more)

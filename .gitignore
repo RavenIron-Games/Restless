@@ -31,3 +31,6 @@ dist/
 # Local build, package and icon scripts, and dev notes: kept out of the repository.
 tools/
 CLAUDE.md
+
+# Python cache
+__pycache__/

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "no_visuals": {
+    "kind": "server-only",
+    "reason": "Restless runs on the dedicated server and no player installs it (README schema v4.1.2, rule 5). It draws nothing itself: places come back as the game makes them, and the optional rumour is a line in the game's own message corner."
+  }
+}

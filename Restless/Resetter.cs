@@ -555,23 +555,44 @@ namespace RavenIron.Restless
                         yield return Worker.NextFrame;
                     }
                     terrain = UnityEngine.Object.Instantiate(zonePrefab, zonePos, Quaternion.identity);
+                    // Off, it keeps its shape and still answers, but is not built anew in every frame in which a hut that
+                    // levels the ground comes or goes. Where that is needed, it is asked for (RoomByRoom).
+                    foreach (var ground in terrain.GetComponentsInChildren<Heightmap>()) ground.enabled = false;
                     yield return Worker.NextFrame;
                 }
 
-                Worker.Phase("layout");
+                Worker.Phase("pieces");
                 r.Why = "the rebuild failed, and the place was left as it was";
                 if (!Alive(new KeyValuePair<ZDOID, ZDO>(site.Proxy.m_uid, site.Proxy))) yield break;
                 var rooms = new List<RoomByRoom.Room>();
                 var dungeons = new List<RoomByRoom.Dungeon>();
                 bool split = RoomByRoom.Splittable();
-                if (!split) Worker.Phase("rebuild in one go");
-                Spawn(site, ghosts, born, split ? rooms : null, split ? dungeons : null);
-                yield return null;
-                foreach (var dungeon in dungeons)
+                if (split && InPieces.Allowed())
                 {
-                    Worker.Phase("layout, rooms");
-                    yield return RoomByRoom.LayOut(dungeon, build => Build(site, born, rooms, build));
-                    dungeon.Generator.gameObject.SetActive(false);
+                    var pieces = new InPieces(site.Kind.Location, site.Proxy.GetInt(ZDOVars.s_seed), site.Pos, site.Proxy.GetRotation());
+                    while (!pieces.Done)
+                    {
+                        Worker.Phase("pieces");
+                        dungeons.Clear();
+                        var watch = System.Diagnostics.Stopwatch.StartNew();
+                        Spawn(ghosts, born, rooms, dungeons, camps: true, () =>
+                            pieces.Step(ghosts, () => dungeons.Count > 0 || watch.Elapsed.TotalMilliseconds > Plugin.MsPerFrame.Value / 2));
+                        yield return null;
+                        // Right away, before the pieces that come after it: what stands by then is what the game would find.
+                        yield return LayOut(site, born, rooms, dungeons);
+                    }
+                    Spawn(ghosts, born, null, null, false, () => ZoneSystem.instance.CreateLocationProxy(site.Kind.Location,
+                        site.Proxy.GetInt(ZDOVars.s_seed), site.Pos, site.Proxy.GetRotation(), ZoneSystem.SpawnMode.Ghost, ghosts));
+                    yield return null;
+                }
+                else
+                {
+                    Worker.Phase(split ? "pieces in one go" : "rebuild in one go");
+                    Spawn(ghosts, born, split ? rooms : null, split ? dungeons : null, false, () =>
+                        _spawn(ZoneSystem.instance, site.Kind.Location, site.Proxy.GetInt(ZDOVars.s_seed), site.Pos, site.Proxy.GetRotation(),
+                            ZoneSystem.SpawnMode.Ghost, ghosts, false));
+                    yield return null;
+                    yield return LayOut(site, born, rooms, dungeons);
                 }
                 foreach (var room in rooms)
                 {
@@ -659,24 +680,36 @@ namespace RavenIron.Restless
             }
         }
 
+        /// <summary>The generators that were put off, laid out over as many frames as it takes.</summary>
+        private static IEnumerator LayOut(Site site, Newborn born, List<RoomByRoom.Room> rooms, List<RoomByRoom.Dungeon> dungeons)
+        {
+            foreach (var dungeon in dungeons)
+            {
+                bool camp = dungeon.Generator.m_algorithm != DungeonGenerator.Algorithm.Dungeon;
+                Worker.Phase(camp ? "layout, camp" : "layout, rooms");
+                if (camp) yield return RoomByRoom.LayOutCamp(dungeon, rooms, build => Build(site, born, rooms, build));
+                else yield return RoomByRoom.LayOut(dungeon, build => Build(site, born, rooms, build));
+                dungeon.Generator.gameObject.SetActive(false);
+            }
+        }
+
         /// <summary>
-        /// Vanilla's own rebuild, in ghost mode, except that a generator's rooms come out empty and are handed back in
-        /// <paramref name="rooms"/> to be filled one at a time.
+        /// Vanilla's own rebuild, in ghost mode, or a part of it, except that a generator's rooms come out empty and are
+        /// handed back in <paramref name="rooms"/> to be filled one at a time.
         /// </summary>
-        private static void Spawn(Site site, List<GameObject> ghosts, Newborn born, List<RoomByRoom.Room> rooms, List<RoomByRoom.Dungeon> dungeons) =>
+        private static void Spawn(List<GameObject> ghosts, Newborn born, List<RoomByRoom.Room> rooms, List<RoomByRoom.Dungeon> dungeons,
+            bool camps, Action spawn) =>
             AsVanilla(born, () =>
             {
                 RoomByRoom.Collect = rooms;
                 RoomByRoom.PutOff = dungeons;
-                try
-                {
-                    _spawn(ZoneSystem.instance, site.Kind.Location, site.Proxy.GetInt(ZDOVars.s_seed), site.Pos, site.Proxy.GetRotation(),
-                        ZoneSystem.SpawnMode.Ghost, ghosts, false);
-                }
+                RoomByRoom.PutOffCamps = camps;
+                try { spawn(); }
                 finally
                 {
                     RoomByRoom.Collect = null;
                     RoomByRoom.PutOff = null;
+                    RoomByRoom.PutOffCamps = false;
                     // Vanilla destroys its ghosts in the frame that made them, before any of them has had an Update. Here they
                     // are taken away over several frames, so they are put to sleep: awake, crows flew off and fires fed themselves.
                     // A generator that still has its layout to do stays up until that is done.

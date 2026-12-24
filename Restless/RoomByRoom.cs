@@ -24,7 +24,9 @@ namespace RavenIron.Restless
     /// ground is wild again, so the heights are taken while the layout still stands (MeasureGround) and used in Fill.
     ///
     /// The layout of a dungeon is spread out too, one room at a time (LayOut), by calling the generator's own steps in the
-    /// order Generate does. A camp's layout is one step: it is short.
+    /// order Generate does. A camp is laid out with stand-ins instead of huts (LayOutCamp): where a hut goes depends only
+    /// on the huts' sizes and on the wild ground. The real huts are needed for the height of the finished ground alone, and
+    /// only those that level it.
     ///
     /// Another mod that has patched the generator (Expand World Data does) may count on it running in one go. Then nothing
     /// is split: see Splittable.
@@ -55,6 +57,9 @@ namespace RavenIron.Restless
 
         internal static List<Room> Collect;
         internal static List<Dungeon> PutOff;
+        /// <summary>Whether camps are put off as well as dungeons.</summary>
+        internal static bool PutOffCamps;
+        private static bool _standIns;
 
         private static readonly HashSet<string> Named = new HashSet<string>();
 
@@ -138,6 +143,85 @@ namespace RavenIron.Restless
             }
         }
 
+        /// <summary>
+        /// DungeonGenerator.Generate for a camp. <paramref name="rooms"/> is the list that <paramref name="build"/> collects in.
+        /// </summary>
+        internal static IEnumerator LayOutCamp(Dungeon d, List<Room> rooms, Action<Action> build)
+        {
+            var gen = d.Generator;
+            int first = rooms.Count;
+            build(() =>
+            {
+                gen.m_generatedSeed = d.Seed;
+                gen.Clear();
+                gen.SetupColliders();
+                gen.SetupAvailableRooms();
+                gen.m_zoneCenter = ZoneSystem.GetZonePos(ZoneSystem.GetZone(gen.transform.position));
+                gen.m_zoneCenter.y = gen.transform.position.y - gen.m_originalPosition.y;
+                Forget();
+                UnityEngine.Random.InitState(d.Seed);
+                _standIns = true;
+                try
+                {
+                    gen.GenerateRooms(ZoneSystem.SpawnMode.Ghost);
+                    gen.Save();
+                }
+                finally
+                {
+                    _standIns = false;
+                    foreach (var room in DungeonGenerator.m_placedRooms) if (room != null) Object.DestroyImmediate(room.gameObject);
+                    Object.DestroyImmediate(gen.m_colliderA);
+                    Object.DestroyImmediate(gen.m_colliderB);
+                    Forget();
+                }
+            });
+            yield return null;
+
+            var mine = rooms.GetRange(first, rooms.Count - first);
+            if (!mine.Exists(r => Has<SnapToGround>(r))) yield break;
+            Worker.Phase("layout, bare huts");
+            var bare = new List<GameObject>();
+            foreach (var room in mine)
+            {
+                if (!Has<TerrainModifier>(room)) continue;
+                build(() =>
+                {
+                    var hut = gen.PlaceRoom(room.Data, room.Pos, room.Rot, null, ZoneSystem.SpawnMode.Client).gameObject;
+                    hut.SetActive(false); // what it does to the ground goes on counting
+                    bare.Add(hut);
+                    ForgetSnappers();
+                });
+                yield return null;
+            }
+            Worker.Phase("layout, ground");
+            build(() => MeasureGround(mine));
+            yield return null;
+            Worker.Phase("layout, tidy");
+            foreach (var hut in bare)
+            {
+                if (hut != null) Object.DestroyImmediate(hut);
+                yield return null;
+            }
+            // The rooms are filled on wild ground, as the game does it.
+            Heightmap.ForceGenerateAll();
+            yield return null;
+        }
+
+        private static bool Has<T>(Room room) where T : Component => room.Data.m_prefab.Asset.GetComponentInChildren<T>(true) != null;
+
+        private static void Forget()
+        {
+            DungeonGenerator.m_placedRooms.Clear();
+            DungeonGenerator.m_openConnections.Clear();
+            DungeonGenerator.m_doorConnections.Clear();
+        }
+
+        private static void ForgetSnappers()
+        {
+            foreach (var snapper in SnapToGround.m_allSnappers) snapper.m_inList = false;
+            SnapToGround.m_allSnappers.Clear();
+        }
+
         private static void Swap<T>(List<T> a, List<T> b)
         {
             var was = a.ToArray();
@@ -150,7 +234,8 @@ namespace RavenIron.Restless
         {
             private static bool Prefix(DungeonGenerator __instance, int seed, ZoneSystem.SpawnMode mode)
             {
-                if (PutOff == null || mode != ZoneSystem.SpawnMode.Ghost || __instance.m_algorithm != DungeonGenerator.Algorithm.Dungeon) return true;
+                if (PutOff == null || mode != ZoneSystem.SpawnMode.Ghost) return true;
+                if (!PutOffCamps && __instance.m_algorithm != DungeonGenerator.Algorithm.Dungeon) return true;
                 PutOff.Add(new Dungeon { Generator = __instance, Seed = seed });
                 return false;
             }
@@ -190,10 +275,10 @@ namespace RavenIron.Restless
         }
 
         /// <summary>Called when the game is about to set things down: every room of the layout stands.</summary>
-        private static void MeasureGround()
+        private static void MeasureGround(List<Room> rooms)
         {
             bool built = false;
-            foreach (var room in Collect)
+            foreach (var room in rooms)
             {
                 if (room.Ground != null) continue;
                 room.Ground = new List<KeyValuePair<Vector3, float>>();
@@ -211,17 +296,30 @@ namespace RavenIron.Restless
         [HarmonyPatch(typeof(SnapToGround), nameof(SnapToGround.SnappAll))]
         private static class Patch_SnappAll
         {
-            private static void Prefix() { if (Collect != null) MeasureGround(); }
+            private static void Prefix() { if (Collect != null) MeasureGround(Collect); }
         }
 
         [HarmonyPatch(typeof(DungeonGenerator), "PlaceRoom", typeof(DungeonDB.RoomData), typeof(Vector3), typeof(Quaternion),
             typeof(RoomConnection), typeof(ZoneSystem.SpawnMode))]
         private static class Patch_PlaceRoom
         {
-            private static void Prefix(ref ZoneSystem.SpawnMode mode, out bool __state)
+            private static bool Prefix(DungeonGenerator __instance, DungeonDB.RoomData roomData, Vector3 pos, Quaternion rot,
+                ref ZoneSystem.SpawnMode mode, ref global::Room __result, out bool __state)
             {
                 __state = Collect != null && mode == ZoneSystem.SpawnMode.Ghost;
-                if (__state) mode = ZoneSystem.SpawnMode.Client;
+                if (!__state) return true;
+                if (!_standIns)
+                {
+                    mode = ZoneSystem.SpawnMode.Client;
+                    return true;
+                }
+                // All that a camp's layout asks of a hut: its name, its size and where it is.
+                var go = new GameObject(roomData.m_prefab.name);
+                go.transform.SetParent(__instance.transform, false);
+                go.transform.SetPositionAndRotation(pos, rot);
+                __result = go.AddComponent<global::Room>();
+                __result.m_size = roomData.RoomInPrefab.m_size;
+                return false;
             }
 
             private static void Postfix(DungeonGenerator __instance, DungeonDB.RoomData roomData, Vector3 pos, Quaternion rot,

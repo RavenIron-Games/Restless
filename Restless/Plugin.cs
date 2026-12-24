@@ -23,7 +23,7 @@ namespace RavenIron.Restless
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "com.raveniron.restless";
-        public const string Version = "0.3.0";
+        public const string Version = "0.3.1";
         internal static ManualLogSource Log;
 
         // ModRequired stays false: a client without Restless is welcome. One that has it must be 0.3.0 or newer.

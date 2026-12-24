@@ -258,6 +258,7 @@ namespace RavenIron.Restless
                 if (s.SparedSpawners > 0 || s.SparedCreatures > 0)
                     Plugin.Log.LogInfo($"  spawn guard at {site.Name}: left {s.SparedSpawners} other spawner(s) and {s.SparedCreatures} creature(s) tied to one.");
                 if (!Plugin.VerboseLogging.Value) return;
+                Plugin.Log.LogInfo($"  longest steps: {string.Join(", ", job.Phases.OrderByDescending(x => x.Value).Take(6).Select(x => $"{x.Key} {x.Value:0.0} ms").ToArray())}");
                 if (s.Kept > 0) Plugin.Log.LogInfo($"  kept: {s.KeptSummary(12)}");
                 Plugin.Log.LogInfo($"  footprint: {Resetter.FootprintText(site)}");
                 Plugin.Log.LogInfo($"  just outside: {(s.Outside.Count == 0 ? "nothing" : string.Join("; ", s.Outside.ToArray()))}");
